@@ -1,0 +1,223 @@
+version: "3.8"
+
+x-logging: &default-logging
+  driver: loki
+  options:
+    loki-url: 'http://loki:3100/api/prom/push'
+    loki-pipeline-stages: |
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}.\d{3}'
+          max_wait_time: 3s
+      - regex:
+          expression: '^(?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2}.\d{3}) (?P<message>(?s:.*))$$'
+
+services:
+  loki:
+    container_name: fn-banking-loki
+    image: grafana/loki:3.7
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+
+  prometheus:
+    container_name: fn-banking-prometheus
+    image: prom/prometheus:v2.47.2
+    command: '--config.file=/etc/prometheus/prometheus.yml'
+    ports:
+      - "9090:9090"
+    volumes:
+      - ${PWD}/config/docker/prometheus/etc:/etc/prometheus
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+
+  grafana:
+    container_name: fn-banking-grafana
+    image: grafana/grafana:10.2.0
+    ports:
+      - "3000:3000"
+    volumes:
+      - ${PWD}/config/docker/grafana/datasources:/etc/grafana/provisioning/datasources
+      - ${PWD}/config/docker/grafana/etc/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yaml
+      - ${PWD}/config/docker/grafana/dashboards:/var/lib/grafana/dashboards
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+
+  tempo:
+    container_name: fn-banking-tempo
+    image: grafana/tempo:2.3.1
+    command: [ "-config.file=/etc/tempo.yml" ]
+    ports:
+      - "14268:14268"
+      - "3200:3200"
+      - "9095:9095"
+      - "4317:4317"
+      - "4318:4318"
+      - "9411:9411"
+    volumes:
+      - ${PWD}/config/docker/tempo/etc/tempo.yml:/etc/tempo.yml
+      - /tmp/tempo:/tmp/tempo
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+
+  db:
+    container_name: fn-banking-postgres
+    image: postgres:18
+    volumes:
+      - ${PWD}/config/docker/postgresql/docker-entrypoint-initdb.d/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:Z,ro
+      - fn-banking-postgres-data:/var/lib/postgresql
+    restart: always
+    env_file:
+      - ${PWD}/config/docker/env/postgresql.env
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-q", "-d", "postgres", "-U", "root" ]
+      timeout: 10s
+      retries: 10
+    ports:
+      - "5433:5432"
+    networks:
+      - fn-banking-network
+
+  kafka:
+    container_name: fn-banking-kafka
+    image: apache/kafka:4.2.1
+    ports:
+      - "9092:9092"
+    env_file:
+      - ${PWD}/config/docker/env/kafka-server.env
+    healthcheck:
+      test: [ "CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092" ]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    networks:
+      - fn-banking-network
+
+  fineract-manager:
+    container_name: fn-banking-fineract-manager
+    image: apache/fineract:latest
+    user: "${FINERACT_USER:-1000}:${FINERACT_GROUP:-1000}"
+    volumes:
+      - ${PWD}/config/docker/logback/logback-override.xml:/app/logback-override.xml
+      - ${PWD}/config/docker/aws/etc/credentials:/etc/aws/credentials:ro
+      - ${PWD}/build/fineract/logs:/var/logs/fineract:rw
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    ports:
+      - "8443:8443"
+      - "8080:8080"
+      - "5001:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      loki:
+        condition: service_started
+    env_file:
+      - ${PWD}/config/docker/env/aws.env
+      - ${PWD}/config/docker/env/fineract.env
+      - ${PWD}/config/docker/env/fineract-common.env
+      - ${PWD}/config/docker/env/fineract-postgresql.env
+      - ${PWD}/config/docker/env/tracing.env
+      - ${PWD}/config/docker/env/oltp.env
+      - ${PWD}/config/docker/env/debug.env
+      - ${PWD}/config/docker/env/fineract-manager.env
+      - ${PWD}/config/docker/env/kafka-client.env
+    environment:
+      - FINERACT_SERVER_SSL_ENABLED=false
+      - FINERACT_SERVER_PORT=8080
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+    healthcheck:
+      test: ["CMD", 'sh', '-c', 'echo -e "Checking for the availability of Fineract server deployment"; while ! nc -z "localhost" 8080; do sleep 1; printf "-"; done; echo -e " >> Fineract server has started";' ]
+      timeout: 1s
+      retries: 60
+
+  fineract-worker:
+    container_name: fn-banking-fineract-worker
+    image: apache/fineract:latest
+    user: "${FINERACT_USER:-1000}:${FINERACT_GROUP:-1000}"
+    volumes:
+      - ${PWD}/config/docker/logback/logback-override.xml:/app/logback-override.xml
+      - ${PWD}/config/docker/aws/etc/credentials:/etc/aws/credentials:ro
+      - ${PWD}/build/fineract/logs:/var/logs/fineract:rw
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    ports:
+      - "8444-8445:8443"
+    depends_on:
+      fineract-manager:
+        condition: service_healthy
+      loki:
+        condition: service_started
+    env_file:
+      - ${PWD}/config/docker/env/aws.env
+      - ${PWD}/config/docker/env/fineract.env
+      - ${PWD}/config/docker/env/fineract-common.env
+      - ${PWD}/config/docker/env/fineract-postgresql.env
+      - ${PWD}/config/docker/env/tracing.env
+      - ${PWD}/config/docker/env/oltp.env
+      - ${PWD}/config/docker/env/debug.env
+      - ${PWD}/config/docker/env/fineract-worker.env
+      - ${PWD}/config/docker/env/kafka-client.env
+    logging: *default-logging
+    networks:
+      - fn-banking-network
+    healthcheck:
+      test: ["CMD", 'sh', '-c', 'echo -e "Checking for the availability of Fineract server deployment"; while ! nc -z "localhost" 8443; do sleep 1; printf "-"; done; echo -e " >> Fineract server has started";' ]
+      timeout: 1s
+      retries: 60
+
+  community-app:
+    container_name: fn-banking-community-app
+    image: openmf/community-app:latest
+    platform: linux/amd64
+    restart: always
+    ports:
+      - "9091:80"
+    volumes:
+      - ${PWD}/config/docker/env/community-app-default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${PWD}/config/docker/env/community-app-patch.sh:/docker-entrypoint.d/patch-https.sh:ro
+    networks:
+      - fn-banking-network
+
+  web-app:
+    container_name: fn-banking-web-app
+    image: openmf/web-app:master
+    platform: linux/amd64
+    restart: always
+    ports:
+      - "4200:80"
+    volumes:
+      - ${PWD}/config/docker/env/env-web-app.js:/usr/share/nginx/html/assets/env.js:ro
+      - ${PWD}/config/docker/env/web-app-default.conf:/etc/nginx/conf.d/default.conf
+    environment:
+      - MIFOS_API_URL=http://localhost:8080/fineract-provider/api/v1
+      - MIFOS_API_VERSION=v1
+      - MIFOS_TENANT_ID=default
+      - MIFOS_TENANT_IDS=default
+      - MIFOS_OAUTH_SERVER_ENABLED=false
+      - MIFOS_OAUTH_SERVER_URL=
+      - MIFOS_OAUTH_CLIENT_ID=
+      - MIFOS_MIN_PASSWORD_LENGTH=8
+      - VNEXT_API_URL=http://localhost:8080/fineract-provider/api/v1
+      - VNEXT_API_PROVIDER=fineract
+      - VNEXT_API_VERSION=v1
+      - VNEXT_INTERBANK_TRANSFERS=false
+    command: ["nginx", "-g", "daemon off;"]
+    networks:
+      - fn-banking-network
+
+volumes:
+  fn-banking-postgres-data:
+
+networks:
+  fn-banking-network:
+    name: fn-banking-network
